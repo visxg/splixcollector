@@ -1,6 +1,13 @@
--- Splix Collector: Yule Log goat farm
--- goats:  workspace.Generated.Obstacles[*].Goat.Hitbox (flow along -X with the obstacles)
--- finish: workspace.Imporant.Finish -> Finish GUI -> PLAY AGAIN button
+-- Splix Collector: Yule Log goat farm (fast / anticheat-aware)
+-- goats:  workspace.Generated.Obstacles[*].Goat.Hitbox (ride obstacles along -X)
+-- finish: workspace.Imporant.Finish -> Finish GUI -> PLAY AGAIN
+--
+-- Server rules this build obeys (measured live on place 97516353747811):
+--   * cumulative run speed above ~68 studs/s -> run reset (teleport to spawn, no reward)
+--   * finishing before ~25s elapsed        -> run reset (no reward)
+--   * a raw TweenService / CFrame jump to the finish is caught instantly
+-- So the cycle flies the real track at <= 68, parks just in front of Finish,
+-- waits out the 25s gate, then walks through it. That is the fastest legal run.
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -8,20 +15,23 @@ local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 
 local player = Players.LocalPlayer
-local firetouchinterest = firetouchinterest
 local getconnections = getconnections
 local firesignal = firesignal
 local getgenv = getgenv
 
 local CONFIG = {
-    FlySpeed = 63,
-    FinishSpeed = 63,
-    ReachDistance = 2.5,
-    CollectDelay = 0.05,
-    ScanInterval = 0.1,
-    NoClip = true,
+    MoveSpeed = 67,        -- studs/s. 68+ starts tripping the server speed check
+    SpeedCap = 68,
+    FinishGate = 25.9,     -- local elapsed at the moment we reach Finish
+    ParkX = 884,           -- hover point just in front of Finish (front face 901.8)
+    CrossX = 910,          -- touch point inside Finish
+    StartX = -660,         -- point past Start (-686.6) that flips LogState -> Running
+    TrackY = 161.4,
+    TrackZ = 6.49,
+    CollectTime = 25,      -- chase goats until this elapsed (capped by parkBy)
     RestartDelay = 0.1,
-    FarmDuration = 60,
+    GoatCooldown = 1.5,
+    ParkMargin = 0.15,
 }
 
 local COL = {
@@ -36,17 +46,16 @@ local COL = {
     close = Color3.fromRGB(232, 98, 98),
 }
 
-local mode = "idle" -- idle | collect | finish
+local mode = "idle"
 local currentStatus = "farm stopped"
-local flightGeneration = 0
-local noClipStore = {}
-local noClipOn = false
 local farmActive = false
 local farmInfinite = false
 local farmGeneration = 0
 local finishRequested = false
-local sessionStart = os.clock()
-local attempted = {}
+local runStartedAt = nil
+local gotoBusy = false
+local moveGen = 0
+local goatCooldown = {}
 local gui = {}
 
 local function setStatus(text)
@@ -73,7 +82,7 @@ end
 local function getFinishPart()
     local imp = workspace:FindFirstChild("Imporant") or workspace:FindFirstChild("Important")
     if not imp then return nil end
-    return imp:FindFirstChild("Finish") or imp:FindFirstChild("Start")
+    return imp:FindFirstChild("Finish")
 end
 
 local function getGoatAmount()
@@ -82,29 +91,6 @@ local function getGoatAmount()
     local g = y and y:FindFirstChild("Goats")
     local a = g and g:FindFirstChild("Amount")
     return a and a.Text or "-"
-end
-
-local function enableNoClip()
-    if not CONFIG.NoClip or noClipOn then return end
-    noClipOn = true
-    local ch = player.Character
-    for _, d in ipairs(workspace:GetDescendants()) do
-        if d:IsA("BasePart") and d.CanCollide and not (ch and d:IsDescendantOf(ch)) then
-            noClipStore[d] = true
-            d.CanCollide = false
-        end
-    end
-end
-
-local function disableNoClip()
-    if not noClipOn then return end
-    noClipOn = false
-    for part in pairs(noClipStore) do
-        if part and part.Parent then
-            pcall(function() part.CanCollide = true end)
-        end
-    end
-    table.clear(noClipStore)
 end
 
 local function scanTargets()
@@ -124,134 +110,119 @@ local function scanTargets()
     return list
 end
 
-local function nearestTarget(root)
-    local now = os.clock()
-    local best, bestDist
-    for _, t in ipairs(scanTargets()) do
-        local last = attempted[t.goat]
-        if not last or now - last > 2 then
-            local d = (t.hitbox.Position - root.Position).Magnitude
-            if not best or d < bestDist then
-                best, bestDist = t, d
-            end
-        end
-    end
-    return best, bestDist
-end
+---------------------------------------------------------------------------
+-- movement driver: one Heartbeat owns the root CFrame
+---------------------------------------------------------------------------
+local drive = {
+    goal = nil,
+    holdCF = nil,
+    speed = CONFIG.MoveSpeed,
+    arrived = false,
+    enabled = true,
+}
 
-local function hover(seconds)
-    local generation = flightGeneration
-    local root, hum = getRoot()
-    if not root then
-        task.wait(seconds)
-        return
-    end
-    if hum then hum.AutoRotate = false end
-    local hold = root.CFrame
-    local tEnd = os.clock() + seconds
-    local conn
-    conn = RunService.Heartbeat:Connect(function()
-        if generation ~= flightGeneration then return end
-        local r = getRoot()
-        if r ~= root then return end
-        r.CFrame = hold
-        r.AssemblyLinearVelocity = Vector3.zero
-        r.AssemblyAngularVelocity = Vector3.zero
-    end)
-    while os.clock() < tEnd and generation == flightGeneration and getRoot() == root do
-        task.wait(0.02)
-    end
-    conn:Disconnect()
-end
-
-local function flyToPart(part, speedKey, reachOverride)
-    local speed = CONFIG[speedKey] or CONFIG.FlySpeed
-    local reach = reachOverride or CONFIG.ReachDistance
-    local generation = flightGeneration
+RunService.Heartbeat:Connect(function(dt)
+    if not drive.enabled then return end
     local root = getRoot()
-    if not root then return "nochar" end
-    enableNoClip()
-
-    local done = false
-    local result = "cancelled"
-    local started = os.clock()
-    local conn
-    conn = RunService.Heartbeat:Connect(function(dt)
-        if done then return end
-        if generation ~= flightGeneration then
-            result = "cancelled"
-            done = true
-            return
-        end
-        local r, hum = getRoot()
-        if not r then
-            result = "nochar"
-            done = true
-            return
-        end
-        if hum then hum.AutoRotate = false end
-        if not part or not part.Parent then
-            result = "gone"
-            done = true
-            return
-        end
-        local pos = r.Position
-        local goal = part.Position
-        local delta = goal - pos
-        local dist = delta.Magnitude
-        if dist <= reach then
-            result = "reached"
-            done = true
-            return
-        end
-        local step = math.min(dist, speed * math.max(dt, 0.001))
-        local nextPos = pos + (delta / dist) * step
-        local flat = Vector3.new(goal.X - pos.X, 0, goal.Z - pos.Z)
-        local cf
-        if flat.Magnitude > 0.05 then
-            cf = CFrame.lookAt(nextPos, nextPos + flat.Unit)
+    if not root then return end
+    if drive.goal then
+        local cur = root.Position
+        local d = drive.goal - cur
+        local dist = d.Magnitude
+        local step = drive.speed * dt
+        if dist <= math.max(step, 0.01) then
+            root.CFrame = CFrame.new(drive.goal)
+            drive.holdCF = CFrame.new(drive.goal)
+            drive.arrived = true
         else
-            cf = CFrame.new(nextPos) * r.CFrame.Rotation
+            local np = cur + d.Unit * step
+            -- gravity pulls the root down between frames; pin Y to the goal plane
+            np = Vector3.new(np.X, drive.goal.Y, np.Z)
+            root.CFrame = CFrame.new(np)
+            drive.holdCF = CFrame.new(np)
+            drive.arrived = false
         end
-        r.CFrame = cf
-        r.AssemblyLinearVelocity = Vector3.zero
-        r.AssemblyAngularVelocity = Vector3.zero
-        if os.clock() - started > 30 then
-            result = "timeout"
-            done = true
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+    elseif drive.holdCF then
+        root.CFrame = drive.holdCF
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+    end
+end)
+
+local function holdAt(pos)
+    drive.goal = nil
+    if pos then
+        drive.holdCF = CFrame.new(pos)
+    else
+        local root = getRoot()
+        drive.holdCF = root and root.CFrame or nil
+    end
+end
+
+local function stopDrive()
+    drive.goal = nil
+    drive.holdCF = nil
+    drive.arrived = false
+end
+
+local function newMove()
+    moveGen = moveGen + 1
+    return moveGen
+end
+
+local function moveTo(pos, gen, timeout)
+    drive.speed = CONFIG.MoveSpeed
+    drive.holdCF = nil
+    drive.arrived = false
+    drive.goal = pos
+    local t0 = os.clock()
+    local limit = timeout or 60
+    while true do
+        if gen and gen ~= moveGen then
+            drive.goal = nil
+            return "cancelled"
         end
-    end)
-    while not done do
+        if drive.arrived then
+            drive.goal = nil
+            drive.holdCF = CFrame.new(pos)
+            return "reached"
+        end
+        if os.clock() - t0 > limit then
+            drive.goal = nil
+            return "timeout"
+        end
         task.wait()
     end
-    conn:Disconnect()
-    return result
 end
 
-local function touchCollect(target)
-    local root = getRoot()
-    local hb = target.hitbox
-    if not root or not hb or not hb.Parent then return end
-
-    if firetouchinterest then
-        pcall(function()
-            firetouchinterest(root, hb, 0)
-        end)
-        hover(CONFIG.CollectDelay)
-        hb = target.hitbox
-        if hb and hb.Parent then
-            pcall(function()
-                firetouchinterest(root, hb, 1)
-            end)
-        end
+local function syncRunState()
+    local st = player:GetAttribute("LogState")
+    if st == "Running" then
+        if not runStartedAt then runStartedAt = os.clock() end
+    else
+        runStartedAt = nil
     end
+    return st
+end
 
-    local started = os.clock()
-    while os.clock() - started < 0.3 do
-        if target.goat.Parent == nil then return end
-        hover(0.03)
+player:GetAttributeChangedSignal("LogState"):Connect(function()
+    syncRunState()
+end)
+
+local function getElapsed()
+    if not runStartedAt then return nil end
+    return os.clock() - runStartedAt
+end
+
+local function waitState(want, timeout)
+    local t0 = os.clock()
+    while os.clock() - t0 < (timeout or 5) do
+        if syncRunState() == want then return true end
+        task.wait()
     end
-    attempted[target.goat] = os.clock()
+    return false
 end
 
 local function clickPlayAgain()
@@ -269,9 +240,7 @@ local function clickPlayAgain()
         if ok and conns then
             for _, c in ipairs(conns) do
                 if c.Enabled then
-                    if pcall(function() c:Fire() end) then
-                        fired = true
-                    end
+                    if pcall(function() c:Fire() end) then fired = true end
                 end
             end
         end
@@ -282,126 +251,196 @@ local function clickPlayAgain()
     return fired
 end
 
-local function flyToFinishAndRestart(shouldRestart)
-    flightGeneration = flightGeneration + 1
-    local generation = flightGeneration
-    mode = "finish"
-    task.wait() -- let the collect flight release the root
-    local finish = getFinishPart()
-    if not finish then
-        mode = "idle"
-        return false
+-- wait until a fresh character is standing at spawn with LogState = Ready
+local function ensureSpawned(timeout)
+    local t0 = os.clock()
+    while os.clock() - t0 < (timeout or 6) do
+        local root = getRoot()
+        if root and player:GetAttribute("LogState") == "Ready" and root.Position.X < -700 then
+            return true
+        end
+        task.wait(0.05)
     end
-    setStatus("flying to finish")
-    flyToPart(finish, "FinishSpeed", 1.5)
-    if generation ~= flightGeneration then return false end
+    return false
+end
 
-    local fg = getFinishGui()
-    local started = os.clock()
-    while os.clock() - started < 4 do
+---------------------------------------------------------------------------
+-- goat chase + run finish
+---------------------------------------------------------------------------
+local function pickGoat(cur, elapsed, parkBy, speed, parkPos)
+    local now = os.clock()
+    local best, bestCost
+    for _, t in ipairs(scanTargets()) do
+        local hb = t.hitbox
+        local last = goatCooldown[hb]
+        if not last or now - last > CONFIG.GoatCooldown then
+            local p = hb.Position
+            local cost = ((p - cur).Magnitude + (parkPos - p).Magnitude) / speed
+            if elapsed + cost <= parkBy then
+                if not bestCost or cost < bestCost then
+                    best, bestCost = t, cost
+                end
+            end
+        end
+    end
+    return best, bestCost
+end
+
+local function chaseGoat(target, gen, speed, limit)
+    local hb = target.hitbox
+    drive.speed = speed
+    local t0 = os.clock()
+    while hb.Parent and os.clock() - t0 < limit do
+        if gen ~= moveGen then break end
+        if player:GetAttribute("LogState") ~= "Running" then break end
+        drive.goal = hb.Position
+        task.wait()
+    end
+    drive.goal = nil
+    local root = getRoot()
+    if root then drive.holdCF = root.CFrame end
+    if hb.Parent then
+        goatCooldown[hb] = os.clock()
+        return "missed"
+    end
+    return "collected"
+end
+
+-- Must be called while LogState == Running.
+local function finishRun(gen, opts)
+    opts = opts or {}
+    local gate = CONFIG.FinishGate
+    local speed = CONFIG.MoveSpeed
+    local parkPos = Vector3.new(CONFIG.ParkX, CONFIG.TrackY, CONFIG.TrackZ)
+    local crossPos = Vector3.new(CONFIG.CrossX, CONFIG.TrackY, CONFIG.TrackZ)
+    local crossLead = (crossPos - parkPos).Magnitude / speed
+    local beginCross = gate - crossLead
+    local parkBy = beginCross - CONFIG.ParkMargin
+    local collectUntil = math.min(opts.collectUntil or CONFIG.CollectTime, parkBy)
+
+    -- collect phase: fly toward the park spot, detour only for goats that fit the budget
+    while true do
+        if gen ~= moveGen then stopDrive(); return "cancelled" end
+        if finishRequested then break end
+        if player:GetAttribute("LogState") ~= "Running" then stopDrive(); return "reset" end
+        local root = getRoot()
+        if not root then stopDrive(); return "nochar" end
+        local elapsed = getElapsed() or 0
+        if elapsed >= collectUntil then break end
+
+        local target, cost = pickGoat(root.Position, elapsed, parkBy, speed, parkPos)
+        if target then
+            setStatus(string.format("goat %s  %.1fs", tostring(target.obstacle.Name), elapsed))
+            chaseGoat(target, gen, speed, (cost or 2) + 1.5)
+        else
+            local d = parkPos - root.Position
+            if d.Magnitude < 6 then
+                holdAt(root.Position)
+                if elapsed >= parkBy then break end
+                setStatus(string.format("holding %.1fs / %.1fs", elapsed, parkBy))
+                task.wait(0.05)
+            else
+                drive.speed = speed
+                drive.goal = parkPos
+                setStatus(string.format("heading to finish %.1fs", elapsed))
+                task.wait(0.03)
+            end
+        end
+    end
+
+    -- head to the park spot
+    if gen ~= moveGen then stopDrive(); return "cancelled" end
+    if player:GetAttribute("LogState") ~= "Running" then stopDrive(); return "reset" end
+    setStatus("heading to finish")
+    local r = moveTo(parkPos, gen, 20)
+    if r ~= "reached" then
+        if r == "cancelled" then return "cancelled" end
+        return r
+    end
+
+    -- wait out the 25s gate
+    while true do
+        if gen ~= moveGen then stopDrive(); return "cancelled" end
+        if player:GetAttribute("LogState") ~= "Running" then stopDrive(); return "reset" end
+        local elapsed = getElapsed() or 0
+        if elapsed >= beginCross then break end
+        setStatus(string.format("waiting gate %.1fs / %.1fs", elapsed, gate))
+        task.wait(0.02)
+    end
+
+    -- cross Finish
+    setStatus("crossing finish")
+    r = moveTo(crossPos, gen, 8)
+    if r == "cancelled" then return "cancelled" end
+
+    local t0 = os.clock()
+    local fg
+    while os.clock() - t0 < 2.5 do
+        fg = getFinishGui()
         if fg and fg.Enabled then break end
-        if generation ~= flightGeneration then return false end
-        hover(0.05)
+        if player:GetAttribute("LogState") == "Ready" then return "reset" end
+        task.wait(0.05)
     end
-    if generation ~= flightGeneration then return false end
     if not (fg and fg.Enabled) then
-        mode = "idle"
-        setStatus("finish screen not reached")
-        return false
+        if player:GetAttribute("LogState") == "Ready" then return "reset" end
+        return "nofinish"
+    end
+    return "finished"
+end
+
+-- Assumes we are at spawn/Ready or already Running. Crosses Start to flip Running.
+local function startRun(gen)
+    local st = syncRunState()
+    if st == "Running" then return true end
+    if st == "Finished" then
+        stopDrive()
+        clickPlayAgain()
+        ensureSpawned(6)
+    end
+    local r = moveTo(Vector3.new(CONFIG.StartX, CONFIG.TrackY, CONFIG.TrackZ), gen, 15)
+    if r ~= "reached" then return false end
+    return waitState("Running", 3)
+end
+
+local function runOneCycle(gen, opts)
+    opts = opts or {}
+    local fg = getFinishGui()
+    if fg and fg.Enabled then
+        stopDrive()
+        clickPlayAgain()
+        ensureSpawned(6)
+    end
+    if gen ~= moveGen then return "cancelled" end
+
+    local started = startRun(gen)
+    if gen ~= moveGen then return "cancelled" end
+    if not started then
+        setStatus("run did not start")
+        return "nostart"
     end
 
-    if not shouldRestart() then
-        mode = "idle"
-        setStatus("at finish")
-        return false
+    local res = finishRun(gen, opts)
+    if res ~= "finished" then
+        return res
     end
 
-    setStatus("restarting")
-    task.wait(CONFIG.RestartDelay)
-    if generation ~= flightGeneration or not shouldRestart() then
-        mode = "idle"
-        return false
-    end
-
-    disableNoClip() -- let the respawned character stand on the spawn
-    local clicked = clickPlayAgain()
-    if not clicked then
-        task.wait(0.25)
-        if generation == flightGeneration and shouldRestart() then
+    if opts.restart then
+        stopDrive()
+        task.wait(CONFIG.RestartDelay)
+        local clicked = clickPlayAgain()
+        if not clicked then
+            task.wait(0.2)
             clicked = clickPlayAgain()
         end
+        if not clicked then return "restartfailed" end
+        ensureSpawned(6)
     end
-    if not clicked then
-        mode = "idle"
-        setStatus("restart failed")
-        return false
-    end
-
-    local deadline = os.clock() + 5
-    while os.clock() < deadline do
-        task.wait(0.1)
-        if generation ~= flightGeneration then return false end
-        if not (fg and fg.Enabled) and getRoot() then break end
-    end
-    task.wait(0.2)
-    local r, hum = getRoot()
-    if r then
-        r.AssemblyLinearVelocity = Vector3.zero
-        r.AssemblyAngularVelocity = Vector3.zero
-    end
-    if hum then hum.AutoRotate = false end
-    mode = "collect"
-    return true
+    return "finished"
 end
 
-local function collectStep()
-    local root = getRoot()
-    if not root then
-        task.wait(0.1)
-        return
-    end
-    local target, dist = nearestTarget(root)
-    if not target then
-        setStatus("scanning")
-        hover(CONFIG.ScanInterval)
-        return
-    end
-    setStatus(string.format("goat %s  (%.0f studs)", tostring(target.obstacle.Name), dist or 0))
-    local result = flyToPart(target.hitbox, "FlySpeed")
-    if result == "reached" then
-        setStatus("collecting")
-        touchCollect(target)
-    end
-end
-
-local function farmLoop(generation)
-    while farmActive and farmGeneration == generation do
-        local fg = getFinishGui()
-        if fg and fg.Enabled then
-            disableNoClip()
-            clickPlayAgain()
-            task.wait(0.5)
-        end
-        local cycleStart = os.clock()
-        mode = "collect"
-        while farmActive and farmGeneration == generation and not finishRequested do
-            if not farmInfinite and os.clock() - cycleStart >= CONFIG.FarmDuration then break end
-            collectStep()
-        end
-        if not (farmActive and farmGeneration == generation) then break end
-        finishRequested = false
-        local restarted = flyToFinishAndRestart(function()
-            return farmActive and farmGeneration == generation
-        end)
-        if restarted then
-            sessionStart = os.clock()
-        else
-            if not (farmActive and farmGeneration == generation) then break end
-            task.wait(0.25)
-        end
-    end
-end
-
+---------------------------------------------------------------------------
+-- farm control
+---------------------------------------------------------------------------
 local function refreshFarmToggles()
     if gui.setAutoFarm then gui.setAutoFarm(farmActive and not farmInfinite) end
     if gui.setInfinity then gui.setInfinity(farmActive and farmInfinite) end
@@ -414,7 +453,8 @@ local function stopFarm()
     finishRequested = false
     farmGeneration = farmGeneration + 1
     if wasActive then
-        flightGeneration = flightGeneration + 1
+        newMove()
+        stopDrive()
         mode = "idle"
         setStatus("farm stopped")
         local _, hum = getRoot()
@@ -423,42 +463,76 @@ local function stopFarm()
     refreshFarmToggles()
 end
 
+local function farmLoop(gen)
+    while farmActive and farmGeneration == gen do
+        mode = "collect"
+        local res = runOneCycle(gen, {
+            collectUntil = CONFIG.CollectTime,
+            restart = true,
+        })
+        finishRequested = false
+        if not (farmActive and farmGeneration == gen) then break end
+        if res == "cancelled" then break end
+        if res ~= "finished" then
+            setStatus("retry: " .. tostring(res))
+            task.wait(0.3)
+        end
+    end
+end
+
 local function beginFarm(infinite)
     if farmActive and farmInfinite == infinite then return end
     if farmActive then stopFarm() end
     farmActive = true
     farmInfinite = infinite
     farmGeneration = farmGeneration + 1
-    local generation = farmGeneration
+    local gen = newMove()
+    local fgen = farmGeneration
     finishRequested = false
-    sessionStart = os.clock()
     mode = "collect"
     setStatus(infinite and "infinity farm" or "auto farm")
     refreshFarmToggles()
     task.spawn(function()
-        farmLoop(generation)
+        farmLoop(fgen)
     end)
 end
 
 local function goToFinish()
     if farmActive then
         finishRequested = true
-        flightGeneration = flightGeneration + 1 -- cut the current collect flight short
         setStatus("finish requested")
         return
     end
-    if mode == "finish" then return end
+    if gotoBusy then return end
+    gotoBusy = true
     task.spawn(function()
-        flyToFinishAndRestart(function()
-            return false
-        end)
+        local gen = newMove()
+        local st = syncRunState()
+        local ok = (st == "Running")
+        if not ok and st == "Ready" then ok = startRun(gen) end
+        if ok then
+            mode = "finish"
+            setStatus("flying to finish")
+            local res = finishRun(gen, { collectUntil = 0 })
+            stopDrive()
+            local root = getRoot()
+            if root then holdAt(root.Position) end
+            mode = "idle"
+            setStatus(res == "finished" and "at finish" or ("finish: " .. tostring(res)))
+        else
+            setStatus("start a run first")
+        end
+        gotoBusy = false
     end)
 end
 
 player.CharacterAdded:Connect(function()
-    disableNoClip()
+    stopDrive()
 end)
 
+---------------------------------------------------------------------------
+-- UI
+---------------------------------------------------------------------------
 local function mkCorner(parent, radius)
     local c = Instance.new("UICorner")
     c.CornerRadius = UDim.new(0, radius or 8)
@@ -569,7 +643,7 @@ local function createSlider(parent, y, text, minV, maxV, step, value, onChanged)
     row.Parent = parent
 
     local function fmt(v)
-        if step < 1 then return string.format("%.1f", v) end
+        if step < 1 then return string.format("%.2f", v) end
         return tostring(math.floor(v + 0.5))
     end
 
@@ -646,8 +720,9 @@ end
 
 local function shutdown()
     stopFarm()
-    disableNoClip()
-    flightGeneration = flightGeneration + 1
+    newMove()
+    drive.enabled = false
+    stopDrive()
     local pg = getPlayerGui()
     local s = pg and pg:FindFirstChild("SplixCollector")
     if s then s:Destroy() end
@@ -808,18 +883,20 @@ local function buildGui()
     gui.status = mkLabel(mainPage, currentStatus, UDim2.new(0, 18, 0, 216), UDim2.new(1, -36, 0, 70), COL.dim, false)
     gui.status.TextYAlignment = Enum.TextYAlignment.Top
 
+    mkLabel(mainPage, string.format("gate %.1fs  |  speed cap %d", CONFIG.FinishGate, CONFIG.SpeedCap),
+        UDim2.new(0, 18, 1, -34), UDim2.new(1, -36, 0, 20), COL.dim, false)
+
     -- Settings page
     mkSection(settingsPage, 12, "MOVEMENT")
-    createSlider(settingsPage, 30, "Speed", 5, 120, 1, CONFIG.FlySpeed, function(v)
-        CONFIG.FlySpeed = v
-        CONFIG.FinishSpeed = v
+    createSlider(settingsPage, 30, "Speed (max 68)", 5, CONFIG.SpeedCap, 1, CONFIG.MoveSpeed, function(v)
+        CONFIG.MoveSpeed = v
     end)
     mkSection(settingsPage, 82, "FARM")
-    createSlider(settingsPage, 100, "Collect Time", 10, 300, 1, CONFIG.FarmDuration, function(v)
-        CONFIG.FarmDuration = v
+    createSlider(settingsPage, 100, "Collect Time", 0, 25, 1, CONFIG.CollectTime, function(v)
+        CONFIG.CollectTime = v
     end)
     mkSection(settingsPage, 152, "RESTART")
-    createSlider(settingsPage, 170, "Restart Delay", 0, 15, 0.1, CONFIG.RestartDelay, function(v)
+    createSlider(settingsPage, 170, "Restart Delay", 0, 5, 0.1, CONFIG.RestartDelay, function(v)
         CONFIG.RestartDelay = v
     end)
     mkSection(settingsPage, 222, "SESSION")
@@ -854,7 +931,9 @@ local function buildGui()
         while screen.Parent do
             task.wait(0.2)
             if gui.time then
-                gui.time.Text = "time: " .. math.floor(os.clock() - sessionStart) .. "s"
+                local st = player:GetAttribute("LogState")
+                local el = getElapsed()
+                gui.time.Text = string.format("state: %s  t: %.1fs", tostring(st), el or 0)
             end
             if gui.goats then
                 gui.goats.Text = "goats: " .. getGoatAmount()
@@ -883,9 +962,11 @@ if getgenv then
                     status = currentStatus,
                     farmActive = farmActive,
                     farmInfinite = farmInfinite,
-                    speed = CONFIG.FlySpeed,
-                    duration = CONFIG.FarmDuration,
-                    restartDelay = CONFIG.RestartDelay,
+                    speed = CONFIG.MoveSpeed,
+                    collectTime = CONFIG.CollectTime,
+                    gate = CONFIG.FinishGate,
+                    runElapsed = getElapsed(),
+                    logState = player:GetAttribute("LogState"),
                     goats = getGoatAmount(),
                     finishOpen = (function()
                         local fg = getFinishGui()
@@ -898,4 +979,4 @@ if getgenv then
     end)
 end
 
-print("[splix] collector loaded  speed=" .. CONFIG.FlySpeed .. "  duration=" .. CONFIG.FarmDuration .. "s")
+print("[splix] collector loaded  speed=" .. CONFIG.MoveSpeed .. "  gate=" .. CONFIG.FinishGate .. "s  collect=" .. CONFIG.CollectTime .. "s")
