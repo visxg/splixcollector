@@ -73,7 +73,7 @@ local function trim(s)
     return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
--- 10 issued keys. Add, remove, or replace entries to revoke/issue keys.
+-- 10 valid keys.
 local VALID_KEYS = {
     "splix-key-01-9f3a-256",
     "splix-key-02-4b7c-256",
