@@ -13,26 +13,64 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Knit = require(ReplicatedStorage:WaitForChild("Packages"):WaitForChild("Knit"))
+local ObstacleService = Knit.GetService("ObstacleService")
 
 local player = Players.LocalPlayer
 local getconnections = getconnections
 local firesignal = firesignal
 local getgenv = getgenv
 
+-- One live instance only: retire any previous SplixCollector before building.
+pcall(function()
+    local env = getgenv and getgenv()
+    local prev = env and env.SplixCollector
+    if type(prev) == "table" and type(prev.unload) == "function" then
+        prev.unload()
+    end
+end)
+
 local CONFIG = {
     MoveSpeed = 67,        -- studs/s. 68+ starts tripping the server speed check
     SpeedCap = 68,
-    FinishGate = 25.9,     -- local elapsed at the moment we reach Finish
+    FinishGate = 25.6,     -- server elapsed at the moment we reach Finish
     ParkX = 884,           -- hover point just in front of Finish (front face 901.8)
     CrossX = 910,          -- touch point inside Finish
     StartX = -660,         -- point past Start (-686.6) that flips LogState -> Running
     TrackY = 161.4,
-    TrackZ = 6.49,
-    CollectTime = 25,      -- chase goats until this elapsed (capped by parkBy)
+    TrackZ = 14.49,        -- midpoint of hitbox lanes z=2 and z=27 (two lanes in reach)
+    CollectTime = 25,      -- route through goats until this elapsed (capped by parkBy)
     RestartDelay = 0.1,
-    GoatCooldown = 1.5,
+    GoatReachX = 42,       -- safe client X window for ObstacleService:CollectGoat
+    GoatReachZ = 20.0,     -- server lateral lane window (tested 20.5 ok, 21.1 false)
+    GoatRetry = 0.08,      -- minimum seconds between failed remote calls per goat
     ParkMargin = 0.15,
 }
+
+-- Event Reward Atlas (Yule Log):
+--   finish < 0:40 -> 200 (Mythic) | < 1:00 -> 120 (Gold)
+--   finish < 1:30 -> 80 (Silver)  | slower -> 50 (Bronze)
+--   each goat pickup adds +10 (cap 10 pickups), so sub-40s finish is the target.
+local REWARD_TIERS = {
+    { name = "Mythic", time = 40, reward = 200 },
+    { name = "Gold", time = 60, reward = 120 },
+    { name = "Silver", time = 90, reward = 80 },
+    { name = "Bronze", time = math.huge, reward = 50 },
+}
+local GOAT_PICKUP_REWARD = 10
+local GOAT_PICKUP_CAP = 10
+
+local function rewardTierFor(elapsed)
+    if type(elapsed) ~= "number" then return REWARD_TIERS[1] end
+    for _, tier in ipairs(REWARD_TIERS) do
+        if elapsed < tier.time then return tier end
+    end
+    return REWARD_TIERS[#REWARD_TIERS]
+end
+
+local KEY_CODE = "premium-key-123-jk4-256"
+local KEY_FILE = "splix_collector_key.txt"
 
 local COL = {
     bg = Color3.fromRGB(15, 15, 20),
@@ -47,7 +85,7 @@ local COL = {
 }
 
 local mode = "idle"
-local currentStatus = "farm stopped"
+local currentStatus = "status idle"
 local farmActive = false
 local farmInfinite = false
 local farmGeneration = 0
@@ -55,12 +93,67 @@ local finishRequested = false
 local runStartedAt = nil
 local gotoBusy = false
 local moveGen = 0
-local goatCooldown = {}
+local unlocked = false
+local activePage = "Main"
 local gui = {}
 
 local function setStatus(text)
     currentStatus = text
 end
+
+local function trim(s)
+    return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function loadSavedKey()
+    if getgenv then
+        local ok, env = pcall(getgenv)
+        if ok and type(env) == "table" and env.SplixKey == KEY_CODE then
+            return true
+        end
+    end
+    if type(readfile) == "function" and type(isfile) == "function" then
+        local ok, data = pcall(function()
+            if isfile(KEY_FILE) then return readfile(KEY_FILE) end
+        end)
+        if ok and type(data) == "string" and trim(data) == KEY_CODE then
+            return true
+        end
+    end
+    return false
+end
+
+local function persistKey()
+    if getgenv then
+        pcall(function() getgenv().SplixKey = KEY_CODE end)
+    end
+    if type(writefile) == "function" then
+        pcall(function() writefile(KEY_FILE, KEY_CODE) end)
+    end
+end
+
+local function requireKey()
+    if unlocked then return true end
+    setStatus("status idle")
+    if gui.applyLockState then gui.applyLockState(false) end
+    return false
+end
+
+local function tryUnlock(input)
+    if trim(input) == KEY_CODE then
+        unlocked = true
+        persistKey()
+        if gui.setKeyError then gui.setKeyError("") end
+        if gui.applyLockState then gui.applyLockState(true) end
+        setStatus("status idle")
+        return true
+    end
+    if gui.setKeyError then gui.setKeyError("invalid key") end
+    setStatus("status idle")
+    return false
+end
+
+unlocked = loadSavedKey()
 
 local function getRoot()
     local ch = player.Character
@@ -121,7 +214,8 @@ local drive = {
     enabled = true,
 }
 
-RunService.Heartbeat:Connect(function(dt)
+local driveConn
+driveConn = RunService.Heartbeat:Connect(function(dt)
     if not drive.enabled then return end
     local root = getRoot()
     if not root then return end
@@ -150,6 +244,10 @@ RunService.Heartbeat:Connect(function(dt)
         root.AssemblyAngularVelocity = Vector3.zero
     end
 end)
+
+local function dropGoal()
+    drive.goal = nil
+end
 
 local function holdAt(pos)
     drive.goal = nil
@@ -212,6 +310,10 @@ player:GetAttributeChangedSignal("LogState"):Connect(function()
 end)
 
 local function getElapsed()
+    local started = player:GetAttribute("LogStartedAt")
+    if type(started) == "number" then
+        return math.max(0, workspace:GetServerTimeNow() - started)
+    end
     if not runStartedAt then return nil end
     return os.clock() - runStartedAt
 end
@@ -267,43 +369,99 @@ end
 ---------------------------------------------------------------------------
 -- goat chase + run finish
 ---------------------------------------------------------------------------
-local function pickGoat(cur, elapsed, parkBy, speed, parkPos)
+-- Remote goat collection: ObstacleService:CollectGoat validates server-side
+-- against the active goat, so the client never needs to touch the hitbox.
+local function tryRemoteCollect(id, hitbox, root, collected, lastAttempt)
+    if collected[id] then return false end
     local now = os.clock()
-    local best, bestCost
+    local last = lastAttempt[id]
+    if last and now - last < CONFIG.GoatRetry then return false end
+    local p = hitbox.Position
+    local r = root.Position
+    if math.abs(p.X - r.X) > CONFIG.GoatReachX then return false end
+    if math.abs(p.Z - r.Z) > CONFIG.GoatReachZ then return false end
+    lastAttempt[id] = now
+    local ok, res = pcall(function()
+        return ObstacleService:CollectGoat(id)
+    end)
+    if ok and res == true then
+        collected[id] = true
+        return true
+    end
+    return false
+end
+
+-- Pick the Z lane to fly on. One position can reach two adjacent lanes
+-- (hitbox Z spacing 25, lateral window 20), so cluster nearby goats and aim
+-- at the midpoint when a pair lines up.
+local function chooseRouteZ(root, collected, speedMap)
+    local rx = CONFIG.GoatReachX
+    local rz = CONFIG.GoatReachZ
+    local cands = {}
+    local rpos = root.Position
     for _, t in ipairs(scanTargets()) do
-        local hb = t.hitbox
-        local last = goatCooldown[hb]
-        if not last or now - last > CONFIG.GoatCooldown then
-            local p = hb.Position
-            local cost = ((p - cur).Magnitude + (parkPos - p).Magnitude) / speed
-            if elapsed + cost <= parkBy then
-                if not bestCost or cost < bestCost then
-                    best, bestCost = t, cost
-                end
+        local id = tonumber(t.obstacle.Name)
+        if id and not collected[id] then
+            local p = t.hitbox.Position
+            local dx = p.X - rpos.X
+            local dz = p.Z - rpos.Z
+            if dx >= -rx then
+                local v = speedMap[id] or 25
+                local tPass = (dx + rx) / (CONFIG.MoveSpeed + v)
+                local need = math.max(0, math.abs(dz) - rz)
+                local tLat = need / CONFIG.MoveSpeed
+                table.insert(cands, {
+                    z = p.Z,
+                    dx = dx,
+                    id = id,
+                    tPass = tPass,
+                    slack = tPass - tLat,
+                })
             end
         end
     end
-    return best, bestCost
-end
-
-local function chaseGoat(target, gen, speed, limit)
-    local hb = target.hitbox
-    drive.speed = speed
-    local t0 = os.clock()
-    while hb.Parent and os.clock() - t0 < limit do
-        if gen ~= moveGen then break end
-        if player:GetAttribute("LogState") ~= "Running" then break end
-        drive.goal = hb.Position
-        task.wait()
+    if #cands == 0 then return CONFIG.TrackZ end
+    -- most urgent feasible goat: smallest time-to-pass minus lateral alignment time
+    local urg, fallback
+    for _, c in ipairs(cands) do
+        if c.slack >= -0.15 then
+            if not urg or c.slack < urg.slack or (c.slack == urg.slack and c.tPass < urg.tPass) then
+                urg = c
+            end
+        end
+        if not fallback or c.tPass < fallback.tPass then
+            fallback = c
+        end
     end
-    drive.goal = nil
-    local root = getRoot()
-    if root then drive.holdCF = root.CFrame end
-    if hb.Parent then
-        goatCooldown[hb] = os.clock()
-        return "missed"
+    urg = urg or fallback
+    local cluster = {}
+    for _, c in ipairs(cands) do
+        if math.abs(c.tPass - urg.tPass) <= 0.5 then
+            table.insert(cluster, c)
+        end
     end
-    return "collected"
+    local options = { urg.z }
+    for _, c in ipairs(cluster) do
+        if c.z ~= urg.z and math.abs(c.z - urg.z) <= rz * 2 then
+            table.insert(options, (c.z + urg.z) * 0.5)
+        end
+    end
+    local bestZ, bestScore, bestDist = urg.z, -1, math.huge
+    for _, zc in ipairs(options) do
+        if math.abs(zc - urg.z) <= rz then
+            local score = 0
+            for _, c in ipairs(cluster) do
+                if math.abs(c.z - zc) <= rz then
+                    score = score + 1
+                end
+            end
+            local d = math.abs(zc - urg.z)
+            if score > bestScore or (score == bestScore and d < bestDist) then
+                bestZ, bestScore, bestDist = zc, score, d
+            end
+        end
+    end
+    return bestZ
 end
 
 -- Must be called while LogState == Running.
@@ -318,7 +476,14 @@ local function finishRun(gen, opts)
     local parkBy = beginCross - CONFIG.ParkMargin
     local collectUntil = math.min(opts.collectUntil or CONFIG.CollectTime, parkBy)
 
-    -- collect phase: fly toward the park spot, detour only for goats that fit the budget
+    local collected = {}
+    local lastAttempt = {}
+    local speedMap = {}
+    local nextSpeedRefresh = 0
+    local collectedCount = 0
+
+    -- collect phase: fly forward while steering across goat lanes; every remote
+    -- CollectGoat call is made from inside the verified X/Z envelope
     while true do
         if gen ~= moveGen then stopDrive(); return "cancelled" end
         if finishRequested then break end
@@ -328,30 +493,39 @@ local function finishRun(gen, opts)
         local elapsed = getElapsed() or 0
         if elapsed >= collectUntil then break end
 
-        local target, cost = pickGoat(root.Position, elapsed, parkBy, speed, parkPos)
-        if target then
-            setStatus(string.format("goat %s  %.1fs", tostring(target.obstacle.Name), elapsed))
-            chaseGoat(target, gen, speed, (cost or 2) + 1.5)
-        else
-            local d = parkPos - root.Position
-            if d.Magnitude < 6 then
-                holdAt(root.Position)
-                if elapsed >= parkBy then break end
-                setStatus(string.format("holding %.1fs / %.1fs", elapsed, parkBy))
-                task.wait(0.05)
-            else
-                drive.speed = speed
-                drive.goal = parkPos
-                setStatus(string.format("heading to finish %.1fs", elapsed))
-                task.wait(0.03)
+        if os.clock() >= nextSpeedRefresh then
+            nextSpeedRefresh = os.clock() + 0.5
+            local ok, entries = pcall(function() return ObstacleService:GetObstacles() end)
+            if ok and type(entries) == "table" then
+                for _, e in ipairs(entries) do
+                    if e.Id and e.Speed then speedMap[e.Id] = e.Speed end
+                end
             end
         end
+
+        for _, t in ipairs(scanTargets()) do
+            local id = tonumber(t.obstacle.Name)
+            if id and not collected[id] then
+                if tryRemoteCollect(id, t.hitbox, root, collected, lastAttempt) then
+                    collectedCount = collectedCount + 1
+                    print(string.format("[splix] goat %s +%d  t=%.2f", tostring(id), collectedCount, elapsed))
+                end
+            end
+        end
+
+        local routeZ = chooseRouteZ(root, collected, speedMap)
+        drive.speed = speed
+        -- near lookahead keeps lateral authority high when switching lanes;
+        -- aiming at the distant park point makes Z correction crawl
+        local gx = math.min(CONFIG.ParkX, root.Position.X + 30)
+        drive.goal = Vector3.new(gx, CONFIG.TrackY, routeZ)
+        task.wait(0.02)
     end
 
     -- head to the park spot
     if gen ~= moveGen then stopDrive(); return "cancelled" end
     if player:GetAttribute("LogState") ~= "Running" then stopDrive(); return "reset" end
-    setStatus("heading to finish")
+    setStatus("farm starts")
     local r = moveTo(parkPos, gen, 20)
     if r ~= "reached" then
         if r == "cancelled" then return "cancelled" end
@@ -364,12 +538,11 @@ local function finishRun(gen, opts)
         if player:GetAttribute("LogState") ~= "Running" then stopDrive(); return "reset" end
         local elapsed = getElapsed() or 0
         if elapsed >= beginCross then break end
-        setStatus(string.format("waiting gate %.1fs / %.1fs", elapsed, gate))
         task.wait(0.02)
     end
 
     -- cross Finish
-    setStatus("crossing finish")
+    setStatus("farm starts")
     r = moveTo(crossPos, gen, 8)
     if r == "cancelled" then return "cancelled" end
 
@@ -415,7 +588,7 @@ local function runOneCycle(gen, opts)
     local started = startRun(gen)
     if gen ~= moveGen then return "cancelled" end
     if not started then
-        setStatus("run did not start")
+        setStatus("farm idle")
         return "nostart"
     end
 
@@ -425,6 +598,7 @@ local function runOneCycle(gen, opts)
     end
 
     if opts.restart then
+        setStatus("farm idle")
         stopDrive()
         task.wait(CONFIG.RestartDelay)
         local clicked = clickPlayAgain()
@@ -443,7 +617,6 @@ end
 ---------------------------------------------------------------------------
 local function refreshFarmToggles()
     if gui.setAutoFarm then gui.setAutoFarm(farmActive and not farmInfinite) end
-    if gui.setInfinity then gui.setInfinity(farmActive and farmInfinite) end
 end
 
 local function stopFarm()
@@ -452,11 +625,11 @@ local function stopFarm()
     farmInfinite = false
     finishRequested = false
     farmGeneration = farmGeneration + 1
+    newMove()
     if wasActive then
-        newMove()
         stopDrive()
         mode = "idle"
-        setStatus("farm stopped")
+        setStatus("farm off")
         local _, hum = getRoot()
         if hum then hum.AutoRotate = true end
     end
@@ -466,6 +639,7 @@ end
 local function farmLoop(gen)
     while farmActive and farmGeneration == gen do
         mode = "collect"
+        setStatus("farm starts")
         local res = runOneCycle(gen, {
             collectUntil = CONFIG.CollectTime,
             restart = true,
@@ -474,14 +648,15 @@ local function farmLoop(gen)
         if not (farmActive and farmGeneration == gen) then break end
         if res == "cancelled" then break end
         if res ~= "finished" then
-            setStatus("retry: " .. tostring(res))
+            setStatus("farm idle")
             task.wait(0.3)
         end
     end
 end
 
 local function beginFarm(infinite)
-    if farmActive and farmInfinite == infinite then return end
+    if not requireKey() then return false end
+    if farmActive and farmInfinite == infinite then return true end
     if farmActive then stopFarm() end
     farmActive = true
     farmInfinite = infinite
@@ -490,20 +665,22 @@ local function beginFarm(infinite)
     local fgen = farmGeneration
     finishRequested = false
     mode = "collect"
-    setStatus(infinite and "infinity farm" or "auto farm")
+    setStatus("farm starts")
     refreshFarmToggles()
     task.spawn(function()
         farmLoop(fgen)
     end)
+    return true
 end
 
 local function goToFinish()
+    if not requireKey() then return false end
     if farmActive then
         finishRequested = true
-        setStatus("finish requested")
-        return
+        setStatus("farm idle")
+        return true
     end
-    if gotoBusy then return end
+    if gotoBusy then return false end
     gotoBusy = true
     task.spawn(function()
         local gen = newMove()
@@ -512,18 +689,19 @@ local function goToFinish()
         if not ok and st == "Ready" then ok = startRun(gen) end
         if ok then
             mode = "finish"
-            setStatus("flying to finish")
+            setStatus("farm starts")
             local res = finishRun(gen, { collectUntil = 0 })
             stopDrive()
             local root = getRoot()
             if root then holdAt(root.Position) end
             mode = "idle"
-            setStatus(res == "finished" and "at finish" or ("finish: " .. tostring(res)))
+            setStatus("farm idle")
         else
-            setStatus("start a run first")
+            setStatus("status idle")
         end
         gotoBusy = false
     end)
+    return true
 end
 
 player.CharacterAdded:Connect(function()
@@ -723,6 +901,10 @@ local function shutdown()
     newMove()
     drive.enabled = false
     stopDrive()
+    if driveConn then
+        pcall(function() driveConn:Disconnect() end)
+        driveConn = nil
+    end
     local pg = getPlayerGui()
     local s = pg and pg:FindFirstChild("SplixCollector")
     if s then s:Destroy() end
@@ -793,6 +975,64 @@ local function buildGui()
     closeBtn.MouseLeave:Connect(function() closeBtn.TextColor3 = COL.dim end)
     closeBtn.MouseButton1Click:Connect(shutdown)
 
+    -- Lock page: hides the farm until the key is accepted.
+    local lockPage = Instance.new("Frame")
+    lockPage.Position = UDim2.new(0, 0, 0, 36)
+    lockPage.Size = UDim2.new(1, 0, 1, -36)
+    lockPage.BackgroundColor3 = COL.bg
+    lockPage.BorderSizePixel = 0
+    lockPage.Active = true
+    lockPage.ZIndex = 10
+    lockPage.Parent = window
+
+    local lockTitle = mkLabel(lockPage, "Key Required", UDim2.new(0, 0, 0, 46), UDim2.new(1, 0, 0, 26), COL.text, true, Enum.TextXAlignment.Center)
+    lockTitle.TextSize = 20
+    local lockSub = mkLabel(lockPage, "Enter your Splix key to unlock the farm", UDim2.new(0, 0, 0, 74), UDim2.new(1, 0, 0, 20), COL.dim, false, Enum.TextXAlignment.Center)
+    lockSub.TextSize = 13
+
+    local keyBox = Instance.new("TextBox")
+    keyBox.AnchorPoint = Vector2.new(0.5, 0)
+    keyBox.Position = UDim2.new(0.5, 0, 0, 106)
+    keyBox.Size = UDim2.new(0, 320, 0, 38)
+    keyBox.BackgroundColor3 = COL.card
+    keyBox.BorderSizePixel = 0
+    keyBox.Font = Enum.Font.Gotham
+    keyBox.PlaceholderText = "paste key"
+    keyBox.PlaceholderColor3 = COL.dim
+    keyBox.Text = ""
+    keyBox.TextColor3 = COL.text
+    keyBox.TextSize = 14
+    keyBox.ClearTextOnFocus = false
+    keyBox.Parent = lockPage
+    mkCorner(keyBox, 8)
+    mkStroke(keyBox, COL.stroke, 1)
+
+    local unlockBtn = Instance.new("TextButton")
+    unlockBtn.AnchorPoint = Vector2.new(0.5, 0)
+    unlockBtn.Position = UDim2.new(0.5, 0, 0, 156)
+    unlockBtn.Size = UDim2.new(0, 160, 0, 36)
+    unlockBtn.BackgroundColor3 = COL.accent
+    unlockBtn.BorderSizePixel = 0
+    unlockBtn.Font = Enum.Font.GothamBold
+    unlockBtn.Text = "Unlock"
+    unlockBtn.TextColor3 = Color3.fromRGB(12, 28, 18)
+    unlockBtn.TextSize = 14
+    unlockBtn.AutoButtonColor = false
+    unlockBtn.Parent = lockPage
+    mkCorner(unlockBtn, 8)
+
+    local keyError = mkLabel(lockPage, "", UDim2.new(0, 0, 0, 200), UDim2.new(1, 0, 0, 20), COL.close, true, Enum.TextXAlignment.Center)
+    keyError.TextSize = 13
+
+    local function attemptUnlock()
+        tryUnlock(keyBox.Text)
+        if unlocked then keyBox.Text = "" end
+    end
+    unlockBtn.MouseButton1Click:Connect(attemptUnlock)
+    keyBox.FocusLost:Connect(function(enterPressed)
+        if enterPressed then attemptUnlock() end
+    end)
+
     local sidebar = Instance.new("Frame")
     sidebar.Position = UDim2.new(0, 0, 0, 36)
     sidebar.Size = UDim2.new(0, 130, 1, -36)
@@ -824,8 +1064,9 @@ local function buildGui()
     local pageBtns = {}
 
     local function showPage(name)
+        activePage = name
         for key, page in pairs(pages) do
-            page.Visible = (key == name)
+            page.Visible = unlocked and (key == name)
             local b = pageBtns[key]
             if b then
                 b.BackgroundTransparency = (key == name) and 0 or 1
@@ -853,9 +1094,30 @@ local function buildGui()
     addPageButton("Main", 12)
     addPageButton("Settings", 50)
 
+    gui.applyLockState = function(isUnlocked)
+        lockPage.Visible = not isUnlocked
+        sidebar.Visible = isUnlocked
+        sep.Visible = isUnlocked
+        if isUnlocked then
+            showPage(activePage)
+        else
+            mainPage.Visible = false
+            settingsPage.Visible = false
+        end
+    end
+    gui.setKeyError = function(text)
+        keyError.Text = text or ""
+    end
+
     -- Main page
     mkSection(mainPage, 12, "FARM")
     gui.setAutoFarm = createToggle(mainPage, 30, "Auto Farm", false, function(on)
+        if not unlocked then
+            if gui.setAutoFarm then gui.setAutoFarm(false) end
+            requireKey()
+            refreshFarmToggles()
+            return
+        end
         if on then
             if farmActive then stopFarm() end
             beginFarm(false)
@@ -864,45 +1126,26 @@ local function buildGui()
         end
         refreshFarmToggles()
     end)
-    gui.setInfinity = createToggle(mainPage, 64, "Infinity Farm", false, function(on)
-        if on then
-            if farmActive then stopFarm() end
-            beginFarm(true)
-        else
-            if farmActive and farmInfinite then stopFarm() end
-        end
-        refreshFarmToggles()
-    end)
-    createButton(mainPage, 102, "Go Finish", goToFinish)
+    createButton(mainPage, 64, "Go Finish", goToFinish)
 
-    mkSection(mainPage, 150, "SESSION")
-    gui.time = mkLabel(mainPage, "time: 0s", UDim2.new(0, 18, 0, 168), UDim2.new(0, 150, 0, 20), COL.text, false)
-    gui.goats = mkLabel(mainPage, "goats: -", UDim2.new(0, 170, 0, 168), UDim2.new(0, 150, 0, 20), COL.text, false)
-
-    mkSection(mainPage, 198, "STATUS")
-    gui.status = mkLabel(mainPage, currentStatus, UDim2.new(0, 18, 0, 216), UDim2.new(1, -36, 0, 70), COL.dim, false)
+    mkSection(mainPage, 116, "STATUS")
+    gui.status = mkLabel(mainPage, currentStatus, UDim2.new(0, 18, 0, 134), UDim2.new(1, -36, 0, 40), COL.dim, false)
     gui.status.TextYAlignment = Enum.TextYAlignment.Top
-
-    mkLabel(mainPage, string.format("gate %.1fs  |  speed cap %d", CONFIG.FinishGate, CONFIG.SpeedCap),
-        UDim2.new(0, 18, 1, -34), UDim2.new(1, -36, 0, 20), COL.dim, false)
 
     -- Settings page
     mkSection(settingsPage, 12, "MOVEMENT")
     createSlider(settingsPage, 30, "Speed (max 68)", 5, CONFIG.SpeedCap, 1, CONFIG.MoveSpeed, function(v)
         CONFIG.MoveSpeed = v
     end)
-    mkSection(settingsPage, 82, "FARM")
-    createSlider(settingsPage, 100, "Collect Time", 0, 25, 1, CONFIG.CollectTime, function(v)
-        CONFIG.CollectTime = v
-    end)
-    mkSection(settingsPage, 152, "RESTART")
-    createSlider(settingsPage, 170, "Restart Delay", 0, 5, 0.1, CONFIG.RestartDelay, function(v)
+    mkSection(settingsPage, 82, "RESTART")
+    createSlider(settingsPage, 100, "Restart Delay", 0, 5, 0.1, CONFIG.RestartDelay, function(v)
         CONFIG.RestartDelay = v
     end)
-    mkSection(settingsPage, 222, "SESSION")
-    createButton(settingsPage, 240, "Unload", shutdown)
+    mkSection(settingsPage, 152, "SESSION")
+    createButton(settingsPage, 170, "Unload", shutdown)
 
     showPage("Main")
+    gui.applyLockState(unlocked)
 
     -- drag
     local dragging = false
@@ -930,14 +1173,6 @@ local function buildGui()
     task.spawn(function()
         while screen.Parent do
             task.wait(0.2)
-            if gui.time then
-                local st = player:GetAttribute("LogState")
-                local el = getElapsed()
-                gui.time.Text = string.format("state: %s  t: %.1fs", tostring(st), el or 0)
-            end
-            if gui.goats then
-                gui.goats.Text = "goats: " .. getGoatAmount()
-            end
             if gui.status and gui.status.Text ~= currentStatus then
                 gui.status.Text = currentStatus
             end
@@ -950,14 +1185,26 @@ buildGui()
 if getgenv then
     pcall(function()
         getgenv().SplixCollector = {
-            startAuto = function() beginFarm(false) end,
-            startInfinity = function() beginFarm(true) end,
+            unlock = tryUnlock,
+            isUnlocked = function() return unlocked end,
+            startAuto = function()
+                if not requireKey() then return false end
+                return beginFarm(false)
+            end,
+            startInfinity = function()
+                if not requireKey() then return false end
+                return beginFarm(true)
+            end,
             stop = stopFarm,
             goFinish = goToFinish,
             unload = shutdown,
             state = function()
                 local r = getRoot()
+                local el = getElapsed()
+                local tier = rewardTierFor(el)
                 return {
+                    unlocked = unlocked,
+                    keyRequired = not unlocked,
                     mode = mode,
                     status = currentStatus,
                     farmActive = farmActive,
@@ -965,8 +1212,14 @@ if getgenv then
                     speed = CONFIG.MoveSpeed,
                     collectTime = CONFIG.CollectTime,
                     gate = CONFIG.FinishGate,
-                    runElapsed = getElapsed(),
+                    runElapsed = el,
                     logState = player:GetAttribute("LogState"),
+                    logReward = player:GetAttribute("LogReward"),
+                    logTier = player:GetAttribute("LogTier"),
+                    rewardTier = tier.name,
+                    rewardBase = tier.reward,
+                    goatPickupReward = GOAT_PICKUP_REWARD,
+                    goatPickupCap = GOAT_PICKUP_CAP,
                     goats = getGoatAmount(),
                     finishOpen = (function()
                         local fg = getFinishGui()
@@ -979,4 +1232,4 @@ if getgenv then
     end)
 end
 
-print("[splix] collector loaded  speed=" .. CONFIG.MoveSpeed .. "  gate=" .. CONFIG.FinishGate .. "s  collect=" .. CONFIG.CollectTime .. "s")
+print("[splix] collector loaded  speed=" .. CONFIG.MoveSpeed .. "  gate=" .. CONFIG.FinishGate .. "s  collect=" .. CONFIG.CollectTime .. "s  key=" .. (unlocked and "unlocked" or "locked"))
