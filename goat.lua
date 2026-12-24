@@ -69,8 +69,33 @@ local function rewardTierFor(elapsed)
     return REWARD_TIERS[#REWARD_TIERS]
 end
 
-local KEY_CODE = "premium-key-123-jk4-256"
+local function trim(s)
+    return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+-- 10 issued keys. Add, remove, or replace entries to revoke/issue keys.
+local VALID_KEYS = {
+    "splix-key-01-9f3a-256",
+    "splix-key-02-4b7c-256",
+    "splix-key-03-8d1e-256",
+    "splix-key-04-2a6f-256",
+    "splix-key-05-c59b-256",
+    "splix-key-06-7e0d-256",
+    "splix-key-07-1f8a-256",
+    "splix-key-08-d34c-256",
+    "splix-key-09-5a9e-256",
+    "splix-key-10-b62f-256",
+}
 local KEY_FILE = "splix_collector_key.txt"
+
+local function findKey(input)
+    local k = trim(input)
+    if k == "" then return nil end
+    for _, valid in ipairs(VALID_KEYS) do
+        if k == valid then return valid end
+    end
+    return nil
+end
 
 local COL = {
     bg = Color3.fromRGB(15, 15, 20),
@@ -94,6 +119,7 @@ local runStartedAt = nil
 local gotoBusy = false
 local moveGen = 0
 local unlocked = false
+local unlockedKey = nil
 local activePage = "Main"
 local gui = {}
 
@@ -101,34 +127,32 @@ local function setStatus(text)
     currentStatus = text
 end
 
-local function trim(s)
-    return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
-end
-
 local function loadSavedKey()
     if getgenv then
         local ok, env = pcall(getgenv)
-        if ok and type(env) == "table" and env.SplixKey == KEY_CODE then
-            return true
+        if ok and type(env) == "table" then
+            local k = findKey(env.SplixKey)
+            if k then return k end
         end
     end
     if type(readfile) == "function" and type(isfile) == "function" then
         local ok, data = pcall(function()
             if isfile(KEY_FILE) then return readfile(KEY_FILE) end
         end)
-        if ok and type(data) == "string" and trim(data) == KEY_CODE then
-            return true
+        if ok and type(data) == "string" then
+            local k = findKey(data)
+            if k then return k end
         end
     end
-    return false
+    return nil
 end
 
-local function persistKey()
+local function persistKey(key)
     if getgenv then
-        pcall(function() getgenv().SplixKey = KEY_CODE end)
+        pcall(function() getgenv().SplixKey = key end)
     end
     if type(writefile) == "function" then
-        pcall(function() writefile(KEY_FILE, KEY_CODE) end)
+        pcall(function() writefile(KEY_FILE, key) end)
     end
 end
 
@@ -140,11 +164,14 @@ local function requireKey()
 end
 
 local function tryUnlock(input)
-    if trim(input) == KEY_CODE then
+    local k = findKey(input)
+    if k then
         unlocked = true
-        persistKey()
+        unlockedKey = k
+        persistKey(k)
         if gui.setKeyError then gui.setKeyError("") end
         if gui.applyLockState then gui.applyLockState(true) end
+        if gui.setKeyStatus then gui.setKeyStatus("key valid") end
         setStatus("status idle")
         return true
     end
@@ -153,7 +180,12 @@ local function tryUnlock(input)
     return false
 end
 
-unlocked = loadSavedKey()
+local function validateKey(input)
+    return findKey(input) ~= nil
+end
+
+unlockedKey = loadSavedKey()
+unlocked = unlockedKey ~= nil
 
 local function getRoot()
     local ch = player.Character
@@ -975,7 +1007,7 @@ local function buildGui()
     closeBtn.MouseLeave:Connect(function() closeBtn.TextColor3 = COL.dim end)
     closeBtn.MouseButton1Click:Connect(shutdown)
 
-    -- Lock page: hides the farm until the key is accepted.
+    -- Key validation page: hides the farm until a valid key is accepted.
     local lockPage = Instance.new("Frame")
     lockPage.Position = UDim2.new(0, 0, 0, 36)
     lockPage.Size = UDim2.new(1, 0, 1, -36)
@@ -985,9 +1017,9 @@ local function buildGui()
     lockPage.ZIndex = 10
     lockPage.Parent = window
 
-    local lockTitle = mkLabel(lockPage, "Key Required", UDim2.new(0, 0, 0, 46), UDim2.new(1, 0, 0, 26), COL.text, true, Enum.TextXAlignment.Center)
+    local lockTitle = mkLabel(lockPage, "Key Validation", UDim2.new(0, 0, 0, 46), UDim2.new(1, 0, 0, 26), COL.text, true, Enum.TextXAlignment.Center)
     lockTitle.TextSize = 20
-    local lockSub = mkLabel(lockPage, "Enter your Splix key to unlock the farm", UDim2.new(0, 0, 0, 74), UDim2.new(1, 0, 0, 20), COL.dim, false, Enum.TextXAlignment.Center)
+    local lockSub = mkLabel(lockPage, "Enter a valid Splix key to unlock", UDim2.new(0, 0, 0, 74), UDim2.new(1, 0, 0, 20), COL.dim, false, Enum.TextXAlignment.Center)
     lockSub.TextSize = 13
 
     local keyBox = Instance.new("TextBox")
@@ -1014,7 +1046,7 @@ local function buildGui()
     unlockBtn.BackgroundColor3 = COL.accent
     unlockBtn.BorderSizePixel = 0
     unlockBtn.Font = Enum.Font.GothamBold
-    unlockBtn.Text = "Unlock"
+    unlockBtn.Text = "Validate"
     unlockBtn.TextColor3 = Color3.fromRGB(12, 28, 18)
     unlockBtn.TextSize = 14
     unlockBtn.AutoButtonColor = false
@@ -1031,6 +1063,9 @@ local function buildGui()
     unlockBtn.MouseButton1Click:Connect(attemptUnlock)
     keyBox.FocusLost:Connect(function(enterPressed)
         if enterPressed then attemptUnlock() end
+    end)
+    keyBox:GetPropertyChangedSignal("Text"):Connect(function()
+        if keyError.Text ~= "" then keyError.Text = "" end
     end)
 
     local sidebar = Instance.new("Frame")
@@ -1108,6 +1143,9 @@ local function buildGui()
     gui.setKeyError = function(text)
         keyError.Text = text or ""
     end
+    gui.setKeyStatus = function(text)
+        if gui.keyStatus then gui.keyStatus.Text = text or "" end
+    end
 
     -- Main page
     mkSection(mainPage, 12, "FARM")
@@ -1141,8 +1179,10 @@ local function buildGui()
     createSlider(settingsPage, 100, "Restart Delay", 0, 5, 0.1, CONFIG.RestartDelay, function(v)
         CONFIG.RestartDelay = v
     end)
-    mkSection(settingsPage, 152, "SESSION")
-    createButton(settingsPage, 170, "Unload", shutdown)
+    mkSection(settingsPage, 152, "KEY")
+    gui.keyStatus = mkLabel(settingsPage, unlocked and "key valid" or "locked", UDim2.new(0, 18, 0, 170), UDim2.new(1, -36, 0, 20), unlocked and COL.accent or COL.dim, false)
+    mkSection(settingsPage, 200, "SESSION")
+    createButton(settingsPage, 218, "Unload", shutdown)
 
     showPage("Main")
     gui.applyLockState(unlocked)
@@ -1186,6 +1226,7 @@ if getgenv then
     pcall(function()
         getgenv().SplixCollector = {
             unlock = tryUnlock,
+            validateKey = validateKey,
             isUnlocked = function() return unlocked end,
             startAuto = function()
                 if not requireKey() then return false end
@@ -1205,6 +1246,7 @@ if getgenv then
                 return {
                     unlocked = unlocked,
                     keyRequired = not unlocked,
+                    keyPool = #VALID_KEYS,
                     mode = mode,
                     status = currentStatus,
                     farmActive = farmActive,
@@ -1232,4 +1274,4 @@ if getgenv then
     end)
 end
 
-print("[splix] collector loaded  speed=" .. CONFIG.MoveSpeed .. "  gate=" .. CONFIG.FinishGate .. "s  collect=" .. CONFIG.CollectTime .. "s  key=" .. (unlocked and "unlocked" or "locked"))
+print("[splix] collector loaded  speed=" .. CONFIG.MoveSpeed .. "  gate=" .. CONFIG.FinishGate .. "s  collect=" .. CONFIG.CollectTime .. "s  keys=" .. #VALID_KEYS .. "  state=" .. (unlocked and "unlocked" or "locked"))
